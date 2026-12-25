@@ -1,0 +1,9 @@
+# Local AI workspaces and private scratch files
+**/.claude
+**/.codex
+**/.cursor
+**/.aider*
+**/.gemini
+**/.specstory
+**/CLAUDE.local.md
+**/.*-private

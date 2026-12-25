@@ -18,6 +18,7 @@
 #include <common/env.h>
 #include <common/except.h>
 #include <common/executor.h>
+#include <common/log_throttle.h>
 #include <common/os/thread.h>
 #include <common/scope_exit.h>
 #include <common/timer.h>
@@ -600,8 +601,6 @@ struct Filter
             const AVSampleFormat sample_fmts[]  = {AV_SAMPLE_FMT_S32, AV_SAMPLE_FMT_NONE};
             const int            sample_rates[] = {format_desc.audio_sample_rate, -1};
 
-            FF(av_opt_set_int(sink, "all_channel_counts", 1, AV_OPT_SEARCH_CHILDREN));
-
 #if LIBAVUTIL_VERSION_MAJOR >= 60 // FFmpeg 8
             FF(av_opt_set_array(sink,
                                 "sample_formats",
@@ -618,6 +617,7 @@ struct Filter
                                 AV_OPT_TYPE_INT,
                                 sample_rates));
 #else
+            FF(av_opt_set_int(sink, "all_channel_counts", 1, AV_OPT_SEARCH_CHILDREN));
             FF(av_opt_set_int_list(sink, "sample_fmts", sample_fmts, -1, AV_OPT_SEARCH_CHILDREN));
             FF(av_opt_set_int_list(sink, "sample_rates", sample_rates, -1, AV_OPT_SEARCH_CHILDREN));
 #endif
@@ -713,6 +713,7 @@ struct AVProducer::Impl
     core::frame_geometry::scale_mode scale_mode_;
     int64_t                          frame_count_    = 0;
     bool                             frame_flush_    = true;
+    bool                             preloading_     = true;
     int64_t                          frame_time_     = AV_NOPTS_VALUE;
     int64_t                          frame_duration_ = AV_NOPTS_VALUE;
     core::draw_frame                 frame_;
@@ -726,7 +727,7 @@ struct AVProducer::Impl
     std::optional<caspar::executor> video_executor_;
     std::optional<caspar::executor> audio_executor_;
 
-    int latency_ = 0;
+    int latency_ = -1;
 
     boost::thread thread_;
 
@@ -752,8 +753,8 @@ struct AVProducer::Impl
                  graph_,
                  seekable >= 0 && seekable < 2 ? std::optional<bool>(false) : std::optional<bool>(),
                  cache)
-        , start_(start ? av_rescale_q(*start, format_tb_, TIME_BASE_Q) : AV_NOPTS_VALUE)
-        , duration_(duration ? av_rescale_q(*duration, format_tb_, TIME_BASE_Q) : AV_NOPTS_VALUE)
+        , start_(start.value_or(AV_NOPTS_VALUE))
+        , duration_(duration.value_or(AV_NOPTS_VALUE))
         , loop_(loop)
         , afilter_(afilter)
         , vfilter_(vfilter)
@@ -816,7 +817,10 @@ struct AVProducer::Impl
     {
         std::vector<int> audio_cadence = format_desc_.audio_cadence;
 
-        input_.reset();
+        // Seeked on open, or the read thread reads from the start until the first seek. With a partial
+        // cache and the source offline, that read fails.
+        const auto firstStart = firstSeek ? *firstSeek : start_.load();
+        input_.reset(seekable_ && firstStart != AV_NOPTS_VALUE ? std::optional<int64_t>(firstStart) : std::nullopt);
         {
             core::monitor::state streams;
             for (auto n = 0UL; n < input_->nb_streams; ++n) {
@@ -843,9 +847,8 @@ struct AVProducer::Impl
                 }
             }
 
-            const auto firstStart = firstSeek ? av_rescale_q(*firstSeek, format_tb_, TIME_BASE_Q) : start;
             if (firstStart != AV_NOPTS_VALUE) {
-                seek_internal(firstStart);
+                seek_internal(firstStart, false); // the input is already there
             } else {
                 reset(input_->start_time != AV_NOPTS_VALUE ? input_->start_time : 0);
             }
@@ -859,9 +862,8 @@ struct AVProducer::Impl
         timer frame_timer;
         timer decode_timer;
 
-        int           warning_debounce = 0;
-        uint8_t       warning_count    = 0;
-        const uint8_t max_warnings     = 5;
+        log_throttle frame_wait_throttle(
+            100, 500, 5, [this] { CASPAR_LOG(warning) << print() << " Too many warnings. Silencing."; });
 
         while (!thread_.interruption_requested()) {
             {
@@ -919,7 +921,7 @@ struct AVProducer::Impl
 
             if ((!video_filter_.frame && !video_filter_.eof) || (!audio_filter_.frame && !audio_filter_.eof)) {
                 if (!progress) {
-                    if (warning_debounce++ % 500 == 100 && warning_count < max_warnings) {
+                    if (frame_wait_throttle.tick()) {
                         if (!video_filter_.frame && !video_filter_.eof) {
                             CASPAR_LOG(warning) << print() << " Waiting for video frame...";
                         } else if (!audio_filter_.frame && !audio_filter_.eof) {
@@ -927,19 +929,15 @@ struct AVProducer::Impl
                         } else {
                             CASPAR_LOG(warning) << print() << " Waiting for frame...";
                         }
-                        warning_count++;
-                        if (warning_count == max_warnings) {
-                            CASPAR_LOG(warning) << print() << " Too many warnings. Silencing.";
-                        }
                     }
 
                     // TODO (perf): Avoid live loop.
-                    std::this_thread::sleep_for(std::chrono::milliseconds(warning_debounce > 25 ? 20 : 5));
+                    std::this_thread::sleep_for(std::chrono::milliseconds(frame_wait_throttle.count() > 25 ? 20 : 5));
                 }
                 continue;
             }
 
-            warning_debounce = warning_count = 0;
+            frame_wait_throttle.reset();
 
             // TODO (fix)
             // if (start_ != AV_NOPTS_VALUE && frame.pts < start_) {
@@ -1028,7 +1026,7 @@ struct AVProducer::Impl
     bool is_ready()
     {
         boost::lock_guard<boost::mutex> lock(buffer_mutex_);
-        return !buffer_.empty() || frame_;
+        return !preloading_ && (!buffer_.empty() || frame_);
     }
 
     core::draw_frame next_frame(const core::video_field field)
@@ -1052,8 +1050,11 @@ struct AVProducer::Impl
                 }
                 return core::draw_frame::still(frame_);
             }
-            graph_->set_tag(diagnostics::tag_severity::WARNING, "underflow");
-            latency_ += 1;
+
+            if (!preloading_) {
+                graph_->set_tag(diagnostics::tag_severity::WARNING, "underflow");
+                latency_ += 1;
+            }
             return core::draw_frame{};
         }
 
@@ -1076,6 +1077,7 @@ struct AVProducer::Impl
         frame_time_     = buffer_[0].pts;
         frame_duration_ = buffer_[0].duration;
         frame_flush_    = false;
+        preloading_     = false;
 
         buffer_.pop_front();
         buffer_cond_.notify_all();
@@ -1089,7 +1091,7 @@ struct AVProducer::Impl
     {
         CASPAR_SCOPE_EXIT { update_state(); };
 
-        seek_ = av_rescale_q(time, format_tb_, TIME_BASE_Q);
+        seek_ = time;
 
         {
             boost::lock_guard<boost::mutex> lock(buffer_mutex_);
@@ -1121,7 +1123,7 @@ struct AVProducer::Impl
     void start(int64_t start)
     {
         CASPAR_SCOPE_EXIT { update_state(); };
-        start_ = av_rescale_q(start, format_tb_, TIME_BASE_Q);
+        start_ = start;
     }
 
     std::optional<int64_t> start() const
@@ -1134,7 +1136,7 @@ struct AVProducer::Impl
     {
         CASPAR_SCOPE_EXIT { update_state(); };
 
-        duration_ = av_rescale_q(duration, format_tb_, TIME_BASE_Q);
+        duration_ = duration;
     }
 
     std::optional<int64_t> duration() const
@@ -1227,13 +1229,13 @@ struct AVProducer::Impl
         return result;
     }
 
-    void seek_internal(int64_t time)
+    void seek_internal(int64_t time, bool seek_input = true)
     {
         time = time != AV_NOPTS_VALUE ? time : 0;
         time = time + (input_->start_time != AV_NOPTS_VALUE ? input_->start_time : 0);
 
         // TODO (fix) Dont seek if time is close future.
-        if (seekable_) {
+        if (seekable_ && seek_input) {
             input_.seek(time);
         }
         frame_flush_ = true;
@@ -1337,9 +1339,17 @@ AVProducer& AVProducer::start(int64_t start)
     return *this;
 }
 
-int64_t AVProducer::time() const { return impl_->time(); }
+int64_t AVProducer::time() const
+{
+    const auto time = impl_->frame_time_;
+    return time != AV_NOPTS_VALUE ? time : 0;
+}
 
-int64_t AVProducer::start() const { return impl_->start().value_or(0); }
+int64_t AVProducer::start() const
+{
+    const auto start = impl_->start_.load();
+    return start != AV_NOPTS_VALUE ? start : 0;
+}
 
 AVProducer& AVProducer::duration(int64_t duration)
 {
@@ -1347,7 +1357,11 @@ AVProducer& AVProducer::duration(int64_t duration)
     return *this;
 }
 
-int64_t AVProducer::duration() const { return impl_->duration().value_or(std::numeric_limits<int64_t>::max()); }
+std::optional<int64_t> AVProducer::duration() const
+{
+    const auto duration = impl_->duration_.load();
+    return duration != AV_NOPTS_VALUE ? std::optional<int64_t>(duration) : std::nullopt;
+}
 
 core::monitor::state AVProducer::state() const
 {

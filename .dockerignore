@@ -11,3 +11,13 @@ casparcg_server
 dist
 build
 src/cmake-build-*
+
+# Local AI workspaces and private scratch files
+**/.claude
+**/.codex
+**/.cursor
+**/.aider*
+**/.gemini
+**/.specstory
+**/CLAUDE.local.md
+**/.*-private

@@ -8,6 +8,13 @@ set(SOURCES
 	producer/av_input.h
 	producer/ffmpeg_producer.cpp
 	producer/ffmpeg_producer.h
+	producer/prefetch.cpp
+	producer/prefetch.h
+	producer/prefetch_range.cpp
+	producer/prefetch_state.cpp
+	producer/prefetch_state.h
+	producer/prefetch_strategy.h
+	producer/prefetch_whole_file.cpp
 	consumer/ffmpeg_consumer.cpp
 	consumer/ffmpeg_consumer.h
 
@@ -16,6 +23,8 @@ set(SOURCES
 	util/audio_resampler.cpp
 	util/audio_resampler.h
 	util/av_assert.h
+	util/time_param.cpp
+	util/time_param.h
 
 	ffmpeg.cpp
 	ffmpeg.h
@@ -32,6 +41,11 @@ target_include_directories(ffmpeg PRIVATE
     ${FFMPEG_INCLUDE_PATH}
     )
 target_precompile_headers(ffmpeg PRIVATE "StdAfx.h")
+
+if (CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+	# GCC 14 false positive inside boost::regex's parser (vector<digraph<char>> realloc).
+	set_source_files_properties(producer/av_input.cpp PROPERTIES COMPILE_OPTIONS "-Wno-stringop-overflow")
+endif()
 
 set_target_properties(ffmpeg PROPERTIES FOLDER modules)
 source_group(sources ./*)
